@@ -45,6 +45,7 @@ SLICE_SCALARS = frozenset(
 class TypeRef:
     kind: Literal[
         "scalar",
+        "refined",
         "str",
         "slice",
         "mut_slice",
@@ -64,7 +65,7 @@ class TypeRef:
     key: TypeRef | None = None  # for map
     val: TypeRef | None = None  # for map
     elements: tuple[TypeRef, ...] = ()  # for tuple
-    blood_path: str = ""  # qualified path for structs/enums/classes
+    blood_path: str = ""  # qualified path for structs/enums/classes/refined
 
     def uses_pack(self) -> bool:
         if self.kind in ("vec", "map", "set", "tuple", "data_struct", "enum"):
@@ -80,6 +81,8 @@ class TypeRef:
     def blood_type_str(self) -> str:
         if self.kind == "scalar":
             return self.name
+        if self.kind == "refined":
+            return self.blood_path or self.name
         if self.kind == "str":
             return "str"
         if self.kind in ("slice", "mut_slice"):
@@ -225,6 +228,9 @@ _FN_SIG_RE = re.compile(
     r"\s*$"
 )
 _CONST_SIG_RE = re.compile(r"^(?:pub\s+)?const\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<ty>[^=]+?)(?:\s*=.*)?$")
+_REFINED_SIG_RE = re.compile(
+    r"^(?:pub\s+)?type\s+(?P<name>[A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(?P<base>[A-Za-z0-9_]+)\s+where\s+(?P<pred>.+)$"
+)
 _PACK_IMPL_RE = re.compile(r"^impl\s+(?:r#)?bind\.(?:r#)?Pack\s+for\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*$")
 _FIELD_RE = re.compile(r"^\s*(pub\s+)?(priv\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,=]+?)(?:\s*=\s*[^,]+)?\s*,?\s*$")
 
@@ -262,6 +268,7 @@ def parse_type(
     *,
     is_return: bool,
     is_mut_param: bool = False,
+    refined_types: dict[str, tuple[str, str]] | None = None,
 ) -> TypeRef | None:
     t = raw.strip()
     for prefix, short in (("std.Option<", "Option<"), ("std.Vec<", "Vec<"), ("std.Map<", "Map<"), ("std.Set<", "Set<")):
@@ -296,8 +303,10 @@ def parse_type(
         if is_mut_param:
             return None
         inner_raw = t[len("Option<") : -1].strip()
-        inner = parse_type(inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return)
-        if inner is None or inner.kind in ("slice", "mut_slice", "bytes_owned", "unit"):
+        inner = parse_type(
+            inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+        )
+        if inner is None or inner.kind in ("slice", "mut_slice", "bytes_owned", "unit", "refined"):
             return None
         if inner.kind == "handle_class" and not is_return:
             return None
@@ -307,8 +316,10 @@ def parse_type(
         if is_mut_param:
             return None
         inner_raw = t[len("Vec<") : -1].strip()
-        inner = parse_type(inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return)
-        if inner is None or inner.kind in ("slice", "mut_slice", "bytes_owned", "unit", "handle_class"):
+        inner = parse_type(
+            inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+        )
+        if inner is None or inner.kind in ("slice", "mut_slice", "bytes_owned", "unit", "handle_class", "refined"):
             return None
         return TypeRef("vec", f"Vec<{inner.name}>", inner=inner)
 
@@ -318,11 +329,17 @@ def parse_type(
         parts = _split_top_level(t[len("Map<") : -1])
         if len(parts) != 2:
             return None
-        kty = parse_type(parts[0], blood_package, data_structs, enums, handle_classes, is_return=is_return)
-        vty = parse_type(parts[1], blood_package, data_structs, enums, handle_classes, is_return=is_return)
+        kty = parse_type(
+            parts[0], blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+        )
+        vty = parse_type(
+            parts[1], blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+        )
         if kty is None or vty is None:
             return None
-        if kty.kind not in ("scalar", "str") or vty.kind in ("slice", "mut_slice", "bytes_owned", "unit", "handle_class"):
+        if kty.kind not in ("scalar", "str") or vty.kind in (
+            "slice", "mut_slice", "bytes_owned", "unit", "handle_class", "refined"
+        ):
             return None
         return TypeRef("map", f"Map<{kty.name}, {vty.name}>", key=kty, val=vty)
 
@@ -330,7 +347,9 @@ def parse_type(
         if is_mut_param:
             return None
         inner_raw = t[len("Set<") : -1].strip()
-        inner = parse_type(inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return)
+        inner = parse_type(
+            inner_raw, blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+        )
         if inner is None or inner.kind not in ("scalar", "str"):
             return None
         return TypeRef("set", f"Set<{inner.name}>", inner=inner)
@@ -343,13 +362,25 @@ def parse_type(
             return None
         elems: list[TypeRef] = []
         for p in parts:
-            ety = parse_type(p, blood_package, data_structs, enums, handle_classes, is_return=is_return)
-            if ety is None or ety.kind in ("slice", "mut_slice", "bytes_owned", "unit", "handle_class", "tuple"):
+            ety = parse_type(
+                p, blood_package, data_structs, enums, handle_classes, is_return=is_return, refined_types=refined_types
+            )
+            if ety is None or ety.kind in ("slice", "mut_slice", "bytes_owned", "unit", "handle_class", "tuple", "refined"):
                 return None
             elems.append(ety)
         return TypeRef("tuple", "(" + ", ".join(e.name for e in elems) + ")", elements=tuple(elems))
 
     short = t.split(".")[-1]
+    if refined_types and short in refined_types and (t == short or t == f"{blood_package}.{short}"):
+        if is_mut_param:
+            return None
+        base_scalar, _ = refined_types[short]
+        return TypeRef(
+            "refined",
+            short,
+            inner=TypeRef("scalar", base_scalar),
+            blood_path=f"{blood_package}.{short}",
+        )
     if short in data_structs and (t == short or t == f"{blood_package}.{short}"):
         if is_mut_param:
             return None
@@ -457,8 +488,10 @@ def _parse_enum_variants(
     return variants
 
 
-def _extract_raw_fn(sig: str) -> tuple[str, list[str], str, list[str], list[str]] | None:
-    sig_clean = re.split(r"\s+(?:requires|ensures)\b", sig.strip(), maxsplit=1)[0].strip()
+def _extract_raw_fn(sig: str) -> tuple[str, list[str], str, list[str], list[str], str] | None:
+    contract_parts = re.split(r"\s+(?=(?:requires|ensures)\b)", sig.strip(), maxsplit=1)
+    sig_clean = contract_parts[0].strip()
+    contracts = contract_parts[1].strip() if len(contract_parts) > 1 else ""
     needs: list[str] = []
     fails: list[str] = []
 
@@ -479,7 +512,7 @@ def _extract_raw_fn(sig: str) -> tuple[str, list[str], str, list[str], list[str]
     fn_name = m.group("name")
     raw_params = _split_top_level(m.group("params").strip()) if m.group("params").strip() else []
     raw_ret = (m.group("ret") or "()").strip()
-    return fn_name, raw_params, raw_ret, needs, fails
+    return fn_name, raw_params, raw_ret, needs, fails, contracts
 
 
 def _parse_param(
@@ -488,6 +521,7 @@ def _parse_param(
     data_structs: set[str],
     enums: set[str],
     handle_classes: set[str],
+    refined_types: dict[str, tuple[str, str]] | None = None,
 ) -> ParamSpec | None:
     rp = rp.strip()
     if rp.startswith("move ") or ":" not in rp:
@@ -504,6 +538,7 @@ def _parse_param(
         handle_classes,
         is_return=False,
         is_mut_param=mutates,
+        refined_types=refined_types,
     )
     if pty is None:
         return None
@@ -543,6 +578,18 @@ def _should_release_gil(
 
 def _is_supported_needs(needs: list[str]) -> bool:
     return all(n.startswith("std.sys.") for n in needs)
+
+
+def _is_exported_pub(entry: dict) -> bool:
+    """Return True only for explicitly `pub` declarations.
+
+    `blood --json map --sig` currently reports `"visibility": "pub"` for
+    package-private items (bare `fn`/`struct`/`enum`/`const` without `pub` or
+    `priv`), while omitting the leading `pub ` keyword in `sig`.
+    """
+    if entry.get("visibility") != "pub":
+        return False
+    return entry.get("sig", "").lstrip().startswith("pub ")
 
 
 def _blood_show_texts(package_dir: Path, symbols: list[str]) -> dict[str, str]:
@@ -596,27 +643,32 @@ def inspect_blood_package(
     pub_structs: dict[str, dict] = {}
     pub_enums: dict[str, dict] = {}
     pub_consts: list[dict] = []
+    refined_types: dict[str, tuple[str, str]] = {}  # short_name -> (base_scalar, predicate)
     pack_types: set[str] = set()
     method_entries: dict[str, list[dict]] = {}
 
     for entry in sigs:
         kind = entry.get("kind")
-        vis = entry.get("visibility")
+        is_pub = _is_exported_pub(entry)
         name = entry.get("name", "")
         parts = name.split(".")
         if parts[0] != blood_package:
             continue
-        if kind == "struct" and vis == "pub" and len(parts) == 2:
+        if kind == "struct" and is_pub and len(parts) == 2:
             pub_structs[parts[1]] = entry
-        elif kind == "enum" and vis == "pub" and len(parts) == 2:
+        elif kind == "enum" and is_pub and len(parts) == 2:
             pub_enums[parts[1]] = entry
-        elif kind == "const" and vis == "pub" and len(parts) == 2:
+        elif kind == "const" and is_pub and len(parts) == 2:
             pub_consts.append(entry)
+        elif kind == "refined" and is_pub and len(parts) == 2:
+            rm = _REFINED_SIG_RE.match(entry.get("sig", "").strip())
+            if rm and rm.group("base") in SUPPORTED_SCALARS:
+                refined_types[parts[1]] = (rm.group("base"), rm.group("pred").strip())
         elif kind == "impl":
             m = _PACK_IMPL_RE.match(entry.get("sig", "").strip())
             if m:
                 pack_types.add(m.group(1))
-        elif kind == "fn" and vis == "pub" and len(parts) == 3:
+        elif kind == "fn" and is_pub and len(parts) == 3:
             method_entries.setdefault(parts[1], []).append(entry)
 
     # Fetch source definitions for Pack structs, Pack enums, and all pub structs (for error payloads).
@@ -705,26 +757,29 @@ def inspect_blood_package(
     # Parse top-level functions.
     functions: list[FnSpec] = []
     for entry in sigs:
-        if entry.get("kind") != "fn" or entry.get("visibility") != "pub":
+        if entry.get("kind") != "fn" or not _is_exported_pub(entry):
             continue
         full_name = entry["name"]
         parts = full_name.split(".")
         if len(parts) != 2 or parts[0] != blood_package:
             continue
-        if include_functions is not None and parts[1] not in include_functions:
+        py_name = parts[1]
+        if include_functions is not None and py_name not in include_functions:
             continue
 
         raw = _extract_raw_fn(entry.get("sig", ""))
         if raw is None:
             continue
-        fn_name, raw_params, raw_ret, needs, fails = raw
+        _, raw_params, raw_ret, needs, fails, contracts = raw
         if not _is_supported_needs(needs):
             continue
 
         params: list[ParamSpec] = []
         ok = True
         for rp in raw_params:
-            ps = _parse_param(rp, blood_package, data_struct_names, enum_names, handle_class_names)
+            ps = _parse_param(
+                rp, blood_package, data_struct_names, enum_names, handle_class_names, refined_types
+            )
             if ps is None:
                 ok = False
                 break
@@ -733,27 +788,36 @@ def inspect_blood_package(
             continue
 
         ret_ty = parse_type(
-            raw_ret, blood_package, data_struct_names, enum_names, handle_class_names, is_return=True
+            raw_ret,
+            blood_package,
+            data_struct_names,
+            enum_names,
+            handle_class_names,
+            is_return=True,
+            refined_types=refined_types,
         )
         if ret_ty is None:
             continue
 
         exprs = int(entry.get("exprs", 0))
         cc = int(entry.get("cc", 1))
+        doc_base = entry.get("doc", "").strip()
+        if contracts:
+            doc_base = f"{doc_base}\n\nBlood contract: {contracts}" if doc_base else f"Blood contract: {contracts}"
         functions.append(
             FnSpec(
                 blood_path=full_name,
-                py_name=fn_name,
+                py_name=py_name,
                 params=params,
                 return_type=ret_ty,
                 fails=fails,
                 needs=needs,
-                doc=entry.get("doc", "").strip(),
+                doc=doc_base,
                 exprs=exprs,
                 cc=cc,
                 release_gil=_should_release_gil(
                     policy=gil_release,
-                    py_name=fn_name,
+                    py_name=py_name,
                     params=params,
                     return_type=ret_ty,
                     needs=needs,
@@ -777,16 +841,24 @@ def inspect_blood_package(
             raw = _extract_raw_fn(entry.get("sig", ""))
             if raw is None:
                 continue
-            _, raw_params, raw_ret, needs, fails = raw
+            _, raw_params, raw_ret, needs, fails, contracts = raw
             if not _is_supported_needs(needs):
                 continue
 
             exprs = int(entry.get("exprs", 0))
             cc = int(entry.get("cc", 1))
             doc = entry.get("doc", "").strip()
+            if contracts:
+                doc = f"{doc}\n\nBlood contract: {contracts}" if doc else f"Blood contract: {contracts}"
 
             ret_ty = parse_type(
-                raw_ret, blood_package, data_struct_names, enum_names, handle_class_names, is_return=True
+                raw_ret,
+                blood_package,
+                data_struct_names,
+                enum_names,
+                handle_class_names,
+                is_return=True,
+                refined_types=refined_types,
             )
             if ret_ty is None:
                 continue
@@ -796,7 +868,9 @@ def inspect_blood_package(
                 params = []
                 ok = True
                 for rp in raw_params:
-                    ps = _parse_param(rp, blood_package, data_struct_names, enum_names, handle_class_names)
+                    ps = _parse_param(
+                        rp, blood_package, data_struct_names, enum_names, handle_class_names, refined_types
+                    )
                     if ps is None:
                         ok = False
                         break
@@ -845,7 +919,9 @@ def inspect_blood_package(
             params = []
             ok = True
             for rp in method_raw_params:
-                ps = _parse_param(rp, blood_package, data_struct_names, enum_names, handle_class_names)
+                ps = _parse_param(
+                    rp, blood_package, data_struct_names, enum_names, handle_class_names, refined_types
+                )
                 if ps is None:
                     ok = False
                     break

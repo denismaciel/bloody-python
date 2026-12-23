@@ -3,6 +3,14 @@ namespace demo;
 pub const MAX_FIB: u64 = 92u64
 pub const VERSION_TAG: str = "blood-demo-v0.3"
 
+/// A percentage refined to 0..=100 (validated automatically across Python FFI!).
+pub type Percent = u64 where self <= 100u64
+
+/// Apply a verified percentage discount to `amount`, guaranteeing result <= amount.
+pub fn apply_discount(amount: u64, pct: Percent) -> u64 ensures { r => r <= amount } {
+    amount - (amount * pct) / 100u64
+}
+
 @derive(Copy)
 pub struct EmptyInput {}
 
@@ -134,9 +142,14 @@ pub fn make_shape(kind: u8, size: f64) -> Shape {
     }
 }
 
+/// Package-private helper (no `pub` or `priv`); must NOT be exported to Python.
+fn internal_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
 /// Add two 64-bit signed integers (traps on overflow in Blood!).
 pub fn add(a: i64, b: i64) -> i64 {
-    a + b
+    internal_add(a, b)
 }
 
 /// Integer quotient and remainder as a tuple.

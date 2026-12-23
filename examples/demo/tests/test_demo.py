@@ -16,6 +16,9 @@ def test_mixed_python_package_and_constants() -> None:
     assert blood_demo.MAX_FIB == 92
     assert blood_demo.VERSION_TAG == "blood-demo-v0.3"
     assert blood_demo.py_banner() == "blood-demo-v0.3 (max_fib=92)"
+    # Package-private Blood helpers must not leak into the native module.
+    assert not hasattr(blood_demo._native, "internal_add")
+    assert not hasattr(blood_demo._native, "demo.internal_add")
 
 
 def test_scalars_and_kwargs() -> None:
@@ -177,3 +180,60 @@ def test_host_capability_and_multithreaded_gil_release() -> None:
     assert results == [expected] * 4
     print(f"\n[GIL release] 4x sum_primes({limit}): seq={seq_s*1000:.1f}ms, par={par_s*1000:.1f}ms ({seq_s/par_s:.2f}x)")
     assert par_s < seq_s * 0.85
+
+
+def test_value_struct_and_enum_hashing() -> None:
+    s1 = blood_demo.Stats(count=4, min=1.0, max=4.0, mean=2.5)
+    s2 = blood_demo.Stats(count=4, min=1.0, max=4.0, mean=2.5)
+    assert hash(s1) == hash(s2)
+    assert {s1, s2} == {s1}
+
+    r1 = blood_demo.Shape.Rect(w=3.0, h=4.0)
+    r2 = blood_demo.Shape.Rect(w=3.0, h=4.0)
+    d1 = blood_demo.Shape.Dot()
+    assert hash(r1) == hash(r2)
+    shapes = {r1: "rect", d1: "dot"}
+    assert shapes[r2] == "rect"
+
+
+def test_vec_buffer_and_tuple_fast_paths() -> None:
+    arr = array.array("d", [2.0, 4.0, 6.0, 8.0])
+    st = blood_demo.describe(arr)
+    assert st == blood_demo.Stats(count=4, min=2.0, max=8.0, mean=5.0)
+    assert blood_demo.filter_positive((-3, -1, 0, 2, 5, 9)) == [2, 5, 9]
+    i64_arr = array.array("q", [-5, 0, 7, -2, 11])
+    assert blood_demo.filter_positive(i64_arr) == [7, 11]
+
+
+def test_shared_handle_multithreaded_and_deadlock_free() -> None:
+    c1 = blood_demo.Counter("a", 0)
+    c2 = blood_demo.Counter("b", 0)
+
+    def worker(tid: int) -> None:
+        for _ in range(200):
+            if tid % 2 == 0:
+                c1.inc(1)
+                m = blood_demo.merge_counters(c1, c2)
+            else:
+                c2.inc(1)
+                m = blood_demo.merge_counters(c2, c1)
+            m.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(worker, i) for i in range(4)]
+        for f in futs:
+            f.result()
+
+    assert c1.value() == 400
+    assert c2.value() == 400
+    c1.close()
+    c2.close()
+
+
+def test_refined_type_validation_and_contract_doc() -> None:
+    assert blood_demo.apply_discount(1000, 25) == 750
+    assert blood_demo.apply_discount(1000, 0) == 1000
+    assert blood_demo.apply_discount(1000, 100) == 0
+    with pytest.raises(ValueError, match="refined type"):
+        blood_demo.apply_discount(1000, 101)
+    assert "ensures" in (blood_demo._native.apply_discount.__doc__ or "")

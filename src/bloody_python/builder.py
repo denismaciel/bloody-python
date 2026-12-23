@@ -27,6 +27,8 @@ class ProjectConfig:
     version: str
     description: str
     requires_python: str
+    dependencies: tuple[str, ...]
+    optional_dependencies: tuple[tuple[str, tuple[str, ...]], ...]
     blood_package: str
     blood_dir: Path
     blood_workspace: Path | None
@@ -87,6 +89,11 @@ def load_project_config(project_root: Path) -> ProjectConfig:
     version = proj.get("version", "0.1.0")
     description = proj.get("description", "")
     requires_python = proj.get("requires-python", ">=3.11")
+    dependencies = tuple(proj.get("dependencies", ()))
+    opt_deps_raw = proj.get("optional-dependencies", {})
+    optional_dependencies = tuple(
+        (str(extra), tuple(deps)) for extra, deps in sorted(opt_deps_raw.items())
+    )
 
     blood_dir = (root / blood_cfg.get("path", ".")).resolve()
     blood_package = blood_cfg.get("package") or _read_blood_package_name(blood_dir)
@@ -110,6 +117,8 @@ def load_project_config(project_root: Path) -> ProjectConfig:
         version=version,
         description=description,
         requires_python=requires_python,
+        dependencies=dependencies,
+        optional_dependencies=optional_dependencies,
         blood_package=blood_package,
         blood_dir=blood_dir,
         blood_workspace=blood_workspace,
@@ -427,6 +436,16 @@ def _dist_info_files(
         meta_lines.append(f"Summary: {cfg.description}")
     if cfg.requires_python:
         meta_lines.append(f"Requires-Python: {cfg.requires_python}")
+    for dep in cfg.dependencies:
+        meta_lines.append(f"Requires-Dist: {dep}")
+    for extra, deps in cfg.optional_dependencies:
+        meta_lines.append(f"Provides-Extra: {extra}")
+        for dep in deps:
+            if ";" in dep:
+                req, marker = dep.split(";", 1)
+                meta_lines.append(f'Requires-Dist: {req.strip()}; ({marker.strip()}) and extra == "{extra}"')
+            else:
+                meta_lines.append(f'Requires-Dist: {dep}; extra == "{extra}"')
     metadata = ("\n".join(meta_lines) + "\n").encode("utf-8")
 
     wheel_txt = (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 from pathlib import Path
 
 from .builder import build_extension, build_wheel_file, load_project_config
@@ -27,6 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     p_stub.add_argument("--path", type=Path, default=Path.cwd())
     p_stub.add_argument("-o", "--out", type=Path, default=None)
 
+    p_verify = sub.add_parser(
+        "verify", help="Run `blood check` and `blood test` (contracts + pkg/verify proofs)"
+    )
+    p_verify.add_argument("--path", type=Path, default=Path.cwd())
+    p_verify.add_argument("--release", action="store_true", help="Run Blood tests with --release")
+
     args = parser.parse_args(argv)
     root = args.path.resolve()
 
@@ -38,7 +45,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "develop":
-        art = build_extension(root, release=not args.dev, out_dir=root)
+        cfg = load_project_config(root)
+        base_dir = cfg.python_source if cfg.python_source is not None else root
+        out_dir = base_dir / cfg.ext_rel_dir
+        art = build_extension(root, release=not args.dev, out_dir=out_dir)
         print(f"Built extension: {art.extension_path}")
         print(f"Generated stub:  {art.pyi_path}")
         return 0
@@ -62,6 +72,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(stub, end="")
         return 0
+
+    if args.cmd == "verify":
+        cfg = load_project_config(root)
+        check_proc = subprocess.run(["blood", "check"], cwd=cfg.blood_dir, check=False)
+        if check_proc.returncode != 0:
+            return check_proc.returncode
+        test_cmd = ["blood", "test"]
+        if args.release:
+            test_cmd.append("--release")
+        test_proc = subprocess.run(test_cmd, cwd=cfg.blood_dir, check=False)
+        return test_proc.returncode
 
     return 1
 

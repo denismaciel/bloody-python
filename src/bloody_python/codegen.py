@@ -82,8 +82,32 @@ def _c_string_literal(s: str) -> str:
     return json.dumps(s)
 
 
+def _is_raw_scalar_vec(ty: TypeRef) -> bool:
+    """True when Vec<T> can bypass bind.Pack varints via raw contiguous slice copy."""
+    return (
+        ty.kind == "vec"
+        and ty.inner is not None
+        and ty.inner.kind == "scalar"
+        and ty.inner.name in _SLICE_FORMAT_SPEC
+    )
+
+
 def _needs_mem_service_ret(ret: TypeRef) -> bool:
-    return ret.kind in ("str", "bytes_owned") or ret.uses_pack()
+    return ret.kind in ("str", "bytes_owned") or _is_raw_scalar_vec(ret) or ret.uses_pack()
+
+
+def _collect_raw_scalar_vec_elems(spec: ModuleSpec) -> list[str]:
+    elems: set[str] = set()
+    for fn in spec.functions:
+        if _is_raw_scalar_vec(fn.return_type):
+            assert fn.return_type.inner is not None
+            elems.add(fn.return_type.inner.name)
+    for cls in spec.classes:
+        for m in cls.methods:
+            if _is_raw_scalar_vec(m.return_type):
+                assert m.return_type.inner is not None
+                elems.add(m.return_type.inner.name)
+    return sorted(elems)
 
 
 def _is_direct_fast_path(fn: FnSpec) -> bool:
@@ -104,6 +128,9 @@ def _py_type_str(ty: TypeRef, *, is_param: bool) -> str:
         if ty.name in ("f32", "f64"):
             return "float"
         return "int"
+    if ty.kind == "refined":
+        assert ty.inner is not None
+        return _py_type_str(ty.inner, is_param=is_param)
     if ty.kind == "str":
         return "str"
     if ty.kind == "slice":
@@ -150,13 +177,17 @@ def _any_pack_used(spec: ModuleSpec) -> bool:
     if any(e.fields for e in spec.errors):
         return True
     for fn in spec.functions:
-        if fn.return_type.uses_pack() or any(p.ty.uses_pack() for p in fn.params):
+        if (fn.return_type.uses_pack() and not _is_raw_scalar_vec(fn.return_type)) or any(
+            p.ty.uses_pack() for p in fn.params
+        ):
             return True
     for cls in spec.classes:
         if cls.constructor and any(p.ty.uses_pack() for p in cls.constructor.params):
             return True
         for m in cls.methods:
-            if m.return_type.uses_pack() or any(p.ty.uses_pack() for p in m.params):
+            if (m.return_type.uses_pack() and not _is_raw_scalar_vec(m.return_type)) or any(
+                p.ty.uses_pack() for p in m.params
+            ):
                 return True
     return False
 
@@ -185,6 +216,9 @@ def _emit_blood_param_decls(params: list[ParamSpec]) -> list[str]:
     for p in params:
         if p.ty.kind == "str":
             decls.append(f"{p.name}_raw: [u8]")
+        elif p.ty.kind == "refined":
+            assert p.ty.inner is not None
+            decls.append(f"{p.name}_raw: {p.ty.inner.blood_type_str()}")
         elif p.ty.uses_pack():
             decls.append(f"{p.name}_pack: [u8]")
         elif p.ty.kind == "handle_class":
@@ -202,6 +236,9 @@ def _emit_blood_ret_out_params(ret: TypeRef, has_fails: bool) -> list[str]:
         out.extend(["mut out_ptr: u64", "mut out_len: u64"])
     elif ret.kind == "handle_class" or ret.is_optional_handle():
         out.append("mut out_val: u64")
+    elif ret.kind == "refined":
+        assert ret.inner is not None
+        out.append(f"mut out_val: {ret.inner.blood_type_str()}")
     elif ret.kind != "unit":
         out.append(f"mut out_val: {ret.blood_type_str()}")
     if has_fails:
@@ -283,6 +320,14 @@ def _emit_blood_ret_store(ret: TypeRef, res_var: str, indent: str) -> list[str]:
             f"{indent}out_ptr = BpyMem.dup_bytes(_res_bytes)",
             f"{indent}out_len = _res_bytes.len()",
         ]
+    if _is_raw_scalar_vec(ret):
+        assert ret.inner is not None
+        ename = ret.inner.name
+        return [
+            f"{indent}let _res_slice = {res_var}.view_linear()",
+            f"{indent}out_ptr = BpyMem.dup_{ename}(_res_slice)",
+            f"{indent}out_len = _res_slice.len()",
+        ]
     if ret.uses_pack():
         return [
             f"{indent}let _out_buf = std.buf.new<u8>()",
@@ -338,12 +383,17 @@ def _emit_blood_wrapped_call(
 ) -> list[str]:
     """Emit body of a status-returning Blood @export function, leasing all handle params safely."""
     lines: list[str] = []
-    # 1. Decode non-handle params first (so invalid UTF-8 / malformed pack fails before leasing handles).
+    # 1. Decode non-handle params first (so invalid UTF-8 / malformed pack / refinement fails before leasing handles).
     for p in params:
         if p.ty.kind == "str":
             lines.append(
                 f"    let {p.name} = try {{ std.bytes.to_str({p.name}_raw)? }} "
                 f"catch {{ std.Malformed {{ .. }} => {{ return -1 }} }}"
+            )
+        elif p.ty.kind == "refined":
+            lines.append(
+                f"    let {p.name} = match {p.ty.blood_path}.check({p.name}_raw) "
+                f"{{ .Some(_v) => _v, .None => {{ return -5 }} }}"
             )
         elif p.ty.uses_pack():
             lines.extend(_emit_blood_unpack_param(p, "    "))
@@ -429,12 +479,14 @@ def generate_abi_blood(spec: ModuleSpec) -> str:
         e.raw_name: (i + 1, e) for i, e in enumerate(spec.errors)
     }
 
+    raw_vec_elems = _collect_raw_scalar_vec_elems(spec)
     lines: list[str] = [
         "// Generated by bloody-python. Do not edit.",
         "namespace bpy_abi;",
         "",
         "extern service BpyMem {",
         '    fn dup_bytes(data: [u8]) -> u64 = "__bpy_dup_bytes";',
+        *[f'    fn dup_{e}(data: [{e}]) -> u64 = "__bpy_dup_{e}";' for e in raw_vec_elems],
         "}",
         "",
     ]
@@ -671,6 +723,29 @@ static int bpy_bind_tuple_kwds(
     return 0;
 }
 
+static int bpy_lock_handles(pthread_mutex_t **locks, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            if (locks[i] == locks[j]) return -1;
+        }
+    }
+    for (size_t i = 1; i < n; i++) {
+        pthread_mutex_t *key = locks[i];
+        size_t j = i;
+        while (j > 0 && (uintptr_t)locks[j - 1] > (uintptr_t)key) {
+            locks[j] = locks[j - 1];
+            j--;
+        }
+        locks[j] = key;
+    }
+    for (size_t i = 0; i < n; i++) pthread_mutex_lock(locks[i]);
+    return 0;
+}
+
+static void bpy_unlock_handles(pthread_mutex_t **locks, size_t n) {
+    for (size_t i = n; i > 0; i--) pthread_mutex_unlock(locks[i - 1]);
+}
+
 /* --- Zero-copy typed buffer validation (PEP 3118) --- */
 
 static int bpy_get_typed_buffer(
@@ -758,18 +833,25 @@ static int bpy_put_bytes(bpy_buf *b, const void *src, size_t n) {
     return 0;
 }
 
-static int bpy_put_uvarint(bpy_buf *b, uint64_t v) {
-    uint8_t tmp[10];
-    size_t n = 0;
+static inline int bpy_put_uvarint(bpy_buf *b, uint64_t v) {
+    if (__builtin_expect(v < 0x80u && b->len < b->cap, 1)) {
+        b->data[b->len++] = (uint8_t)v;
+        return 0;
+    }
+    if (__builtin_expect(b->len + 10 > b->cap, 0)) {
+        if (bpy_buf_reserve(b, 10) < 0) return -1;
+    }
+    uint8_t *p = b->data + b->len;
     while (v >= 0x80u) {
-        tmp[n++] = (uint8_t)((v & 0x7Fu) | 0x80u);
+        *p++ = (uint8_t)((v & 0x7Fu) | 0x80u);
         v >>= 7;
     }
-    tmp[n++] = (uint8_t)v;
-    return bpy_put_bytes(b, tmp, n);
+    *p++ = (uint8_t)v;
+    b->len = (size_t)(p - b->data);
+    return 0;
 }
 
-static int bpy_put_svarint(bpy_buf *b, int64_t v) {
+static inline int bpy_put_svarint(bpy_buf *b, int64_t v) {
     uint64_t zz = ((uint64_t)v << 1) ^ (uint64_t)(v >> 63);
     return bpy_put_uvarint(b, zz);
 }
@@ -825,14 +907,31 @@ static int bpy_get_u8(bpy_rd *r, uint8_t *out) {
     return 0;
 }
 
-static int bpy_get_uvarint(bpy_rd *r, uint64_t *out) {
-    uint64_t acc = 0;
-    unsigned shift = 0;
-    for (unsigned i = 0; i < 10; i++) {
-        uint8_t byte = 0;
-        if (bpy_get_u8(r, &byte) < 0) return -1;
+static inline int bpy_get_uvarint(bpy_rd *r, uint64_t *out) {
+    size_t pos = r->pos;
+    size_t len = r->len;
+    if (__builtin_expect(pos >= len, 0)) {
+        PyErr_SetString(PyExc_ValueError, "Truncated bind.Pack stream");
+        return -1;
+    }
+    const uint8_t *data = r->data;
+    uint8_t b0 = data[pos++];
+    if (__builtin_expect(b0 < 0x80u, 1)) {
+        r->pos = pos;
+        *out = (uint64_t)b0;
+        return 0;
+    }
+    uint64_t acc = (uint64_t)(b0 & 0x7Fu);
+    unsigned shift = 7;
+    for (unsigned i = 1; i < 10; i++) {
+        if (__builtin_expect(pos >= len, 0)) {
+            PyErr_SetString(PyExc_ValueError, "Truncated bind.Pack stream");
+            return -1;
+        }
+        uint8_t byte = data[pos++];
         acc |= (uint64_t)(byte & 0x7Fu) << shift;
         if ((byte & 0x80u) == 0) {
+            r->pos = pos;
             *out = acc;
             return 0;
         }
@@ -842,7 +941,7 @@ static int bpy_get_uvarint(bpy_rd *r, uint64_t *out) {
     return -1;
 }
 
-static int bpy_get_svarint(bpy_rd *r, int64_t *out) {
+static inline int bpy_get_svarint(bpy_rd *r, int64_t *out) {
     uint64_t zz = 0;
     if (bpy_get_uvarint(r, &zz) < 0) return -1;
     *out = (int64_t)((zz >> 1) ^ (uint64_t)-(int64_t)(zz & 1u));
@@ -1039,25 +1138,98 @@ def _emit_pack_unpack_fns(
     elif ty.kind in ("vec", "set"):
         assert ty.inner is not None
         inner_cid = _type_c_id(ty.inner)
-        lines += [
-            "    if (PyList_Check(obj)) {",
-            "        Py_ssize_t n = PyList_Size(obj);",
-            "        if (bpy_put_uvarint(b, (uint64_t)n) < 0) return -1;",
-            "        for (Py_ssize_t i = 0; i < n; i++) {",
-            f"            if (bpy_pack_{inner_cid}(st, b, PyList_GetItem(obj, i)) < 0) return -1;",
-            "        }",
-            "        return 0;",
-            "    }",
-            "    PyObject *tup = PySequence_Tuple(obj);",
-            "    if (!tup) return -1;",
-            "    Py_ssize_t n = PyTuple_Size(tup);",
-            "    if (bpy_put_uvarint(b, (uint64_t)n) < 0) { Py_DECREF(tup); return -1; }",
-            "    for (Py_ssize_t i = 0; i < n; i++) {",
-            f"        if (bpy_pack_{inner_cid}(st, b, PyTuple_GetItem(tup, i)) < 0) {{ Py_DECREF(tup); return -1; }}",
-            "    }",
-            "    Py_DECREF(tup);",
-            "    return 0;",
-        ]
+        if ty.kind == "vec" and ty.inner.kind == "scalar" and ty.inner.name in _SLICE_FORMAT_SPEC:
+            fmt_char, itemsize = _SLICE_FORMAT_SPEC[ty.inner.name]
+            c_elem = _C_SCALAR_MAP[ty.inner.name]
+            if ty.inner.name == "u8":
+                buf_put = "if (bpy_put_bytes(b, raw, (size_t)n) < 0) { PyBuffer_Release(&view); return -1; }"
+            elif ty.inner.name in ("u16", "u32", "u64"):
+                buf_put = (
+                    "for (size_t i = 0; i < (size_t)n; i++) "
+                    "{ if (bpy_put_uvarint(b, (uint64_t)raw[i]) < 0) { PyBuffer_Release(&view); return -1; } }"
+                )
+            elif ty.inner.name in ("i8", "i16", "i32", "i64"):
+                buf_put = (
+                    "for (size_t i = 0; i < (size_t)n; i++) "
+                    "{ if (bpy_put_svarint(b, (int64_t)raw[i]) < 0) { PyBuffer_Release(&view); return -1; } }"
+                )
+            elif ty.inner.name == "f32":
+                buf_put = (
+                    "for (size_t i = 0; i < (size_t)n; i++) "
+                    "{ if (bpy_put_f32(b, raw[i]) < 0) { PyBuffer_Release(&view); return -1; } }"
+                )
+            else:
+                buf_put = (
+                    "for (size_t i = 0; i < (size_t)n; i++) "
+                    "{ if (bpy_put_f64(b, raw[i]) < 0) { PyBuffer_Release(&view); return -1; } }"
+                )
+            lines += [
+                "    if (PyList_Check(obj)) {",
+                "        Py_ssize_t n = PyList_Size(obj);",
+                "        if (bpy_put_uvarint(b, (uint64_t)n) < 0) return -1;",
+                "        for (Py_ssize_t i = 0; i < n; i++) {",
+                f"            if (bpy_pack_{inner_cid}(st, b, PyList_GetItem(obj, i)) < 0) return -1;",
+                "        }",
+                "        return 0;",
+                "    }",
+                "    if (PyTuple_Check(obj)) {",
+                "        Py_ssize_t n = PyTuple_Size(obj);",
+                "        if (bpy_put_uvarint(b, (uint64_t)n) < 0) return -1;",
+                "        for (Py_ssize_t i = 0; i < n; i++) {",
+                f"            if (bpy_pack_{inner_cid}(st, b, PyTuple_GetItem(obj, i)) < 0) return -1;",
+                "        }",
+                "        return 0;",
+                "    }",
+                "    {",
+                "        Py_buffer view;",
+                f"        if (bpy_get_typed_buffer(obj, &view, '{fmt_char}', {itemsize}, 0) == 0) {{",
+                f"            size_t n = (size_t)(view.len / {itemsize});",
+                f"            const {c_elem} *raw = (const {c_elem} *)view.buf;",
+                "            if (bpy_put_uvarint(b, (uint64_t)n) < 0) { PyBuffer_Release(&view); return -1; }",
+                f"            {buf_put}",
+                "            PyBuffer_Release(&view);",
+                "            return 0;",
+                "        }",
+                "        PyErr_Clear();",
+                "    }",
+                "    PyObject *tup = PySequence_Tuple(obj);",
+                "    if (!tup) return -1;",
+                "    Py_ssize_t n = PyTuple_Size(tup);",
+                "    if (bpy_put_uvarint(b, (uint64_t)n) < 0) { Py_DECREF(tup); return -1; }",
+                "    for (Py_ssize_t i = 0; i < n; i++) {",
+                f"        if (bpy_pack_{inner_cid}(st, b, PyTuple_GetItem(tup, i)) < 0) {{ Py_DECREF(tup); return -1; }}",
+                "    }",
+                "    Py_DECREF(tup);",
+                "    return 0;",
+            ]
+        else:
+            lines += [
+                "    if (PyList_Check(obj)) {",
+                "        Py_ssize_t n = PyList_Size(obj);",
+                "        if (bpy_put_uvarint(b, (uint64_t)n) < 0) return -1;",
+                "        for (Py_ssize_t i = 0; i < n; i++) {",
+                f"            if (bpy_pack_{inner_cid}(st, b, PyList_GetItem(obj, i)) < 0) return -1;",
+                "        }",
+                "        return 0;",
+                "    }",
+                "    if (PyTuple_Check(obj)) {",
+                "        Py_ssize_t n = PyTuple_Size(obj);",
+                "        if (bpy_put_uvarint(b, (uint64_t)n) < 0) return -1;",
+                "        for (Py_ssize_t i = 0; i < n; i++) {",
+                f"            if (bpy_pack_{inner_cid}(st, b, PyTuple_GetItem(obj, i)) < 0) return -1;",
+                "        }",
+                "        return 0;",
+                "    }",
+                "    PyObject *tup = PySequence_Tuple(obj);",
+                "    if (!tup) return -1;",
+                "    Py_ssize_t n = PyTuple_Size(tup);",
+                "    if (bpy_put_uvarint(b, (uint64_t)n) < 0) { Py_DECREF(tup); return -1; }",
+                "    for (Py_ssize_t i = 0; i < n; i++) {",
+                f"        if (bpy_pack_{inner_cid}(st, b, PyTuple_GetItem(tup, i)) < 0) {{ Py_DECREF(tup); return -1; }}",
+                "    }",
+                "    Py_DECREF(tup);",
+                "    return 0;",
+            ]
     elif ty.kind == "map":
         assert ty.key is not None and ty.val is not None
         kcid = _type_c_id(ty.key)
@@ -1416,12 +1588,30 @@ def _emit_value_record_type(
         lines.append("    return PyBool_FromLong(op == Py_EQ);")
     lines += ["}", ""]
 
-    # slots & spec
+    # hash (value-type semantics matching richcompare; raises TypeError if any field is unhashable)
     lines += [
+        f"static Py_hash_t {c_prefix}_hash(PyObject *self_obj) {{",
+        "    Py_uhash_t h = (Py_uhash_t)(uintptr_t)Py_TYPE(self_obj) * 0x9E3779B97F4A7C15ULL;",
+    ]
+    if fields:
+        lines.append(f"    PyBlood_{c_prefix} *self = (PyBlood_{c_prefix} *)self_obj;")
+        for f in fields:
+            lines += [
+                f"    Py_hash_t fh_{f.name} = PyObject_Hash(self->f_{f.name});",
+                f"    if (fh_{f.name} == -1) return -1;",
+                f"    h ^= (Py_uhash_t)fh_{f.name} + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);",
+            ]
+    lines += [
+        "    Py_hash_t res = (Py_hash_t)h;",
+        "    return res == -1 ? -2 : res;",
+        "}",
+        "",
+        # slots & spec
         f"static PyType_Slot {c_prefix}_slots[] = {{",
         f"    {{Py_tp_dealloc, (void *){c_prefix}_dealloc}},",
         f"    {{Py_tp_new, (void *){c_prefix}_new}},",
         f"    {{Py_tp_repr, (void *){c_prefix}_repr}},",
+        f"    {{Py_tp_hash, (void *){c_prefix}_hash}},",
         f"    {{Py_tp_richcompare, (void *){c_prefix}_richcompare}},",
     ]
     if fields:
@@ -1530,11 +1720,12 @@ def _emit_enum_types(en: EnumSpec, py_module: str) -> list[str]:
 def _emit_c_arg_decls_and_parse(
     params: list[ParamSpec],
     cleanup: list[str],
-) -> tuple[list[str], list[str], list[str]]:
-    """Parse from `bound[i]` into C args."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Parse from `bound[i]` into C args, returning (pre_decls, parse, c_args, handle_obj_vars)."""
     pre_decls: list[str] = []
     parse: list[str] = []
     c_args: list[str] = []
+    handle_obj_vars: list[str] = []
 
     for idx, p in enumerate(params):
         arg = f"bound[{idx}]"
@@ -1565,23 +1756,21 @@ def _emit_c_arg_decls_and_parse(
             cleanup.append(f"    bpy_buf_free(&{p.name}_pack);")
             c_args.extend([f"(const uint8_t *){p.name}_pack.data", f"(size_t){p.name}_pack.len"])
         elif ty.kind == "handle_class":
+            hvar = f"{p.name}_hobj"
             parse.append(f"    if (!PyObject_TypeCheck({arg}, (PyTypeObject *)st->type_{ty.name})) {{")
             parse.append(f'        PyErr_SetString(PyExc_TypeError, "{p.name} must be a {ty.name}");')
             parse.append("        goto cleanup;")
             parse.append("    }")
-            parse.append(f"    uint64_t {p.name}_h = ((PyBlood_{ty.name} *){arg})->handle;")
-            parse.append(f"    if ({p.name}_h == 0) {{")
-            parse.append(f'        PyErr_SetString(PyExc_ValueError, "{ty.name} handle is closed");')
-            parse.append("        goto cleanup;")
-            parse.append("    }")
-            c_args.append(f"{p.name}_h")
+            parse.append(f"    PyBlood_{ty.name} *{hvar} = (PyBlood_{ty.name} *){arg};")
+            handle_obj_vars.append(hvar)
+            c_args.append(f"{hvar}->handle")
         elif ty.kind == "str":
             parse.append(f"    Py_ssize_t {p.name}_len = 0;")
             parse.append(f"    const char *{p.name}_ptr = PyUnicode_AsUTF8AndSize({arg}, &{p.name}_len);")
             parse.append(f"    if (!{p.name}_ptr) goto cleanup;")
             c_args.extend([f"(const uint8_t *){p.name}_ptr", f"(size_t){p.name}_len"])
-        elif ty.kind == "scalar":
-            btype = ty.name
+        elif ty.kind in ("scalar", "refined"):
+            btype = ty.inner.name if ty.kind == "refined" and ty.inner is not None else ty.name
             if btype in ("i8", "i16", "i32", "i64"):
                 parse.append(f"    long long _{p.name}_ll = PyLong_AsLongLong({arg});")
                 parse.append(f"    if (_{p.name}_ll == -1 && PyErr_Occurred()) goto cleanup;")
@@ -1628,12 +1817,15 @@ def _emit_c_arg_decls_and_parse(
         else:
             raise ValueError(f"Unsupported param type: {ty}")
 
-    return pre_decls, parse, c_args
+    return pre_decls, parse, c_args, handle_obj_vars
 
 
 def _emit_c_scalar_return_expr(ret: TypeRef, var_name: str) -> str:
     if ret.kind == "unit":
         return "Py_NewRef(Py_None)"
+    if ret.kind == "refined":
+        assert ret.inner is not None
+        return _emit_c_scalar_return_expr(ret.inner, var_name)
     assert ret.kind == "scalar"
     if ret.name in ("i8", "i16", "i32", "i64"):
         return f"PyLong_FromLongLong((long long){var_name})"
@@ -1665,6 +1857,8 @@ def _emit_c_status_error_check(
         '            PyErr_SetString(PyExc_ValueError, "Handle is closed or invalid");',
         "        } else if (rc == -4) {",
         '            PyErr_SetString(PyExc_RuntimeError, "Handle is busy or poisoned");',
+        "        } else if (rc == -5) {",
+        f'            PyErr_SetString(PyExc_ValueError, "{label}: argument violates Blood refined type constraint");',
     ]
     if has_fails:
         for i, err in enumerate(spec.errors, start=1):
@@ -1700,6 +1894,62 @@ def _emit_c_status_error_check(
     return lines
 
 
+def _emit_c_locked_call(
+    *,
+    handle_vars: list[str],
+    release_gil: bool,
+    call_stmt: str,
+    rt: str,
+) -> list[str]:
+    """Emit Blood call with optional GIL release and deadlock-free per-handle locking."""
+    lines: list[str] = []
+    if handle_vars:
+        n = len(handle_vars)
+        lock_init = ", ".join(f"&{hv}->lock" for hv in handle_vars)
+        lines.append(f"    pthread_mutex_t *_hlocks[{n}] = {{{lock_init}}};")
+        if n > 1:
+            lines += [
+                "    for (size_t _i = 0; _i < " + str(n) + "; _i++) {",
+                "        for (size_t _j = _i + 1; _j < " + str(n) + "; _j++) {",
+                "            if (_hlocks[_i] == _hlocks[_j]) {",
+                '                PyErr_SetString(PyExc_RuntimeError, "Handle is busy (aliased in same call)");',
+                "                goto cleanup;",
+                "            }",
+                "        }",
+                "    }",
+            ]
+        closed_cond = " || ".join(f"{hv}->handle == 0" for hv in handle_vars)
+        if release_gil:
+            lines.append("    Py_BEGIN_ALLOW_THREADS")
+        if n == 1:
+            lines.append("    pthread_mutex_lock(_hlocks[0]);")
+        else:
+            lines.append(f"    bpy_lock_handles(_hlocks, {n});")
+        lines.append(f"    if (__builtin_expect({closed_cond}, 0)) {{")
+        lines.append("        rc = -3;")
+        lines.append("    } else {")
+        lines.append("        bpy_ensure_thread();")
+        lines.append(f"        {call_stmt}")
+        lines.append(f"        trap_code = {rt}_last_trap_code();")
+        lines.append("    }")
+        if n == 1:
+            lines.append("    pthread_mutex_unlock(_hlocks[0]);")
+        else:
+            lines.append(f"    bpy_unlock_handles(_hlocks, {n});")
+        if release_gil:
+            lines.append("    Py_END_ALLOW_THREADS")
+        return lines
+
+    if release_gil:
+        lines.append("    Py_BEGIN_ALLOW_THREADS")
+    lines.append("    bpy_ensure_thread();")
+    lines.append(f"    {call_stmt}")
+    lines.append(f"    trap_code = {rt}_last_trap_code();")
+    if release_gil:
+        lines.append("    Py_END_ALLOW_THREADS")
+    return lines
+
+
 def _emit_c_decode_out(ret: TypeRef, cls_drop_map: dict[str, str]) -> list[str]:
     if ret.kind == "str":
         return [
@@ -1709,6 +1959,25 @@ def _emit_c_decode_out(ret: TypeRef, cls_drop_map: dict[str, str]) -> list[str]:
     if ret.kind == "bytes_owned":
         return [
             "    py_res = PyBytes_FromStringAndSize((const char *)(uintptr_t)out_ptr, (Py_ssize_t)out_len);",
+            "    if (out_ptr) free((void *)(uintptr_t)out_ptr);",
+        ]
+    if _is_raw_scalar_vec(ret):
+        assert ret.inner is not None
+        c_elem = _C_SCALAR_MAP[ret.inner.name]
+        elem_expr = _emit_c_scalar_return_expr(ret.inner, "_arr[_i]")
+        return [
+            "    {",
+            f"        const {c_elem} *_arr = (const {c_elem} *)(uintptr_t)out_ptr;",
+            "        PyObject *_lst = PyList_New((Py_ssize_t)out_len);",
+            "        if (_lst) {",
+            "            for (uint64_t _i = 0; _i < out_len; _i++) {",
+            f"                PyObject *_item = {elem_expr};",
+            "                if (!_item) { Py_DECREF(_lst); _lst = NULL; break; }",
+            "                PyList_SetItem(_lst, (Py_ssize_t)_i, _item);",
+            "            }",
+            "        }",
+            "        py_res = _lst;",
+            "    }",
             "    if (out_ptr) free((void *)(uintptr_t)out_ptr);",
         ]
     if ret.uses_pack():
@@ -1726,6 +1995,8 @@ def _emit_c_decode_out(ret: TypeRef, cls_drop_map: dict[str, str]) -> list[str]:
             f"    PyBlood_{ret.name} *hobj = (PyBlood_{ret.name} *)PyType_GenericAlloc((PyTypeObject *)st->type_{ret.name}, 0);",
             f"    if (!hobj) {{ bpy_ensure_thread(); {drop_sym}(out_val); goto cleanup; }}",
             "    hobj->handle = out_val;",
+            "    pthread_mutex_init(&hobj->lock, NULL);",
+            "    hobj->lock_inited = 1;",
             "    py_res = (PyObject *)hobj;",
         ]
     if ret.is_optional_handle():
@@ -1739,6 +2010,8 @@ def _emit_c_decode_out(ret: TypeRef, cls_drop_map: dict[str, str]) -> list[str]:
             f"        PyBlood_{cname} *hobj = (PyBlood_{cname} *)PyType_GenericAlloc((PyTypeObject *)st->type_{cname}, 0);",
             f"        if (!hobj) {{ bpy_ensure_thread(); {drop_sym}(out_val); goto cleanup; }}",
             "        hobj->handle = out_val;",
+            "        pthread_mutex_init(&hobj->lock, NULL);",
+            "        hobj->lock_inited = 1;",
             "        py_res = (PyObject *)hobj;",
             "    }",
         ]
@@ -1793,6 +2066,10 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
         f"        {drop_sym}(self->handle);",
         "        self->handle = 0;",
         "    }",
+        "    if (self->lock_inited) {",
+        "        pthread_mutex_destroy(&self->lock);",
+        "        self->lock_inited = 0;",
+        "    }",
         "    PyTypeObject *tp = Py_TYPE(self_obj);",
         "    ((freefunc)PyType_GetSlot(tp, Py_tp_free))(self_obj);",
         "    Py_DECREF(tp);",
@@ -1808,11 +2085,15 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
         "",
         f"static PyObject *cls_{cls.name}_close(PyObject *self_obj, PyObject *Py_UNUSED(ignored)) {{",
         f"    PyBlood_{cls.name} *self = (PyBlood_{cls.name} *)self_obj;",
+        "    Py_BEGIN_ALLOW_THREADS",
+        "    pthread_mutex_lock(&self->lock);",
         "    if (self->handle != 0) {",
         "        bpy_ensure_thread();",
         f"        {drop_sym}(self->handle);",
         "        self->handle = 0;",
         "    }",
+        "    pthread_mutex_unlock(&self->lock);",
+        "    Py_END_ALLOW_THREADS",
         "    return Py_NewRef(Py_None);",
         "}",
         "",
@@ -1842,7 +2123,7 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
         nargs = len(ctor.params)
         has_fails = bool(ctor.fails)
         cleanup: list[str] = []
-        pre_decls, parse, c_args = _emit_c_arg_decls_and_parse(ctor.params, cleanup)
+        pre_decls, parse, c_args, h_vars = _emit_c_arg_decls_and_parse(ctor.params, cleanup)
         c_args.append("&out_val")
         if has_fails:
             c_args.extend(["&err_ptr", "&err_len"])
@@ -1874,13 +2155,14 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
         if has_fails:
             lines.append("    uint64_t err_ptr = 0;")
             lines.append("    uint64_t err_len = 0;")
-        if ctor.release_gil:
-            lines.append("    Py_BEGIN_ALLOW_THREADS")
-        lines.append("    bpy_ensure_thread();")
-        lines.append(f"    rc = {new_sym}({', '.join(c_args)});")
-        lines.append(f"    trap_code = {rt}_last_trap_code();")
-        if ctor.release_gil:
-            lines.append("    Py_END_ALLOW_THREADS")
+        lines.extend(
+            _emit_c_locked_call(
+                handle_vars=h_vars,
+                release_gil=ctor.release_gil,
+                call_stmt=f"rc = {new_sym}({', '.join(c_args)});",
+                rt=rt,
+            )
+        )
         lines += [
             "    if (__builtin_expect(trap_code != 0, 0)) {",
             *(["        if (err_ptr) free((void *)(uintptr_t)err_ptr);"] if has_fails else []),
@@ -1895,6 +2177,8 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
             "        goto cleanup;",
             "    }",
             "    obj->handle = out_val;",
+            "    pthread_mutex_init(&obj->lock, NULL);",
+            "    obj->lock_inited = 1;",
             "    py_res = (PyObject *)obj;",
             "cleanup:",
             *cleanup,
@@ -1910,7 +2194,8 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
         has_out_buf = _needs_mem_service_ret(m.return_type)
         has_fails = bool(m.fails)
         cleanup = []
-        pre_decls, parse, c_args = _emit_c_arg_decls_and_parse(m.params, cleanup)
+        pre_decls, parse, c_args, h_vars = _emit_c_arg_decls_and_parse(m.params, cleanup)
+        all_h_vars = h_vars if m.is_static else ["self", *h_vars]
 
         if nargs > 0:
             pnames = ", ".join(_c_string_literal(p.name) for p in m.params)
@@ -1930,13 +2215,6 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
             "    PyObject *py_res = NULL;",
             *pre_decls,
         ]
-        if not m.is_static:
-            lines += [
-                "    if (__builtin_expect(self->handle == 0, 0)) {",
-                f'        PyErr_SetString(PyExc_ValueError, "{cls.name} handle is closed");',
-                "        goto cleanup;",
-                "    }",
-            ]
         if nargs > 0:
             lines.append(f"    PyObject *bound[{nargs}];")
             lines.append(
@@ -1960,7 +2238,8 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
             lines.append("    uint64_t out_val = 0;")
             call_args.append("&out_val")
         elif m.return_type.kind != "unit":
-            c_ret_ty = _C_SCALAR_MAP[m.return_type.name]
+            base_ret = m.return_type.inner.name if m.return_type.kind == "refined" and m.return_type.inner else m.return_type.name
+            c_ret_ty = _C_SCALAR_MAP[base_ret]
             lines.append(f"    {c_ret_ty} out_val = 0;")
             call_args.append("&out_val")
         if has_fails:
@@ -1968,13 +2247,14 @@ def _emit_handle_class_c(cls: ClassSpec, spec: ModuleSpec, cls_drop_map: dict[st
             lines.append("    uint64_t err_len = 0;")
             call_args.extend(["&err_ptr", "&err_len"])
 
-        if m.release_gil:
-            lines.append("    Py_BEGIN_ALLOW_THREADS")
-        lines.append("    bpy_ensure_thread();")
-        lines.append(f"    rc = {sym}({', '.join(call_args)});")
-        lines.append(f"    trap_code = {rt}_last_trap_code();")
-        if m.release_gil:
-            lines.append("    Py_END_ALLOW_THREADS")
+        lines.extend(
+            _emit_c_locked_call(
+                handle_vars=all_h_vars,
+                release_gil=m.release_gil,
+                call_stmt=f"rc = {sym}({', '.join(call_args)});",
+                rt=rt,
+            )
+        )
 
         lines.append("    if (__builtin_expect(trap_code != 0, 0)) {")
         if has_out_buf:
@@ -2066,6 +2346,15 @@ def generate_bridge_c(spec: ModuleSpec, free_threaded: bool = False) -> str:
         "    if (out && len) memcpy(out, ptr, len);",
         "    return out;",
         "}",
+        *[
+            f"uint8_t *__bpy_dup_{e}(const {_C_SCALAR_MAP[e]} *ptr, size_t len) {{\n"
+            f"    size_t nbytes = len * sizeof({_C_SCALAR_MAP[e]});\n"
+            "    uint8_t *out = (uint8_t *)malloc(nbytes ? nbytes : 1);\n"
+            "    if (out && nbytes) memcpy(out, ptr, nbytes);\n"
+            "    return out;\n"
+            "}"
+            for e in _collect_raw_scalar_vec_elems(spec)
+        ],
         "",
         "static pthread_key_t bpy_thread_key;",
         "static pthread_once_t bpy_thread_key_once = PTHREAD_ONCE_INIT;",
@@ -2139,6 +2428,8 @@ def generate_bridge_c(spec: ModuleSpec, free_threaded: bool = False) -> str:
             "typedef struct {",
             "    PyObject_HEAD",
             "    uint64_t handle;",
+            "    pthread_mutex_t lock;",
+            "    int lock_inited;",
             f"}} PyBlood_{cls.name};",
         ]
     lines.append("")
@@ -2177,7 +2468,7 @@ def generate_bridge_c(spec: ModuleSpec, free_threaded: bool = False) -> str:
         nargs = len(fn.params)
         has_fails = bool(fn.fails)
         cleanup: list[str] = []
-        pre_decls, parse, c_args = _emit_c_arg_decls_and_parse(fn.params, cleanup)
+        pre_decls, parse, c_args, h_vars = _emit_c_arg_decls_and_parse(fn.params, cleanup)
 
         if nargs > 0:
             pnames = ", ".join(_c_string_literal(p.name) for p in fn.params)
@@ -2234,7 +2525,8 @@ def generate_bridge_c(spec: ModuleSpec, free_threaded: bool = False) -> str:
                 lines.append("    uint64_t out_val = 0;")
                 c_args.append("&out_val")
             elif fn.return_type.kind != "unit":
-                c_ret_ty = _C_SCALAR_MAP[fn.return_type.name]
+                base_ret = fn.return_type.inner.name if fn.return_type.kind == "refined" and fn.return_type.inner else fn.return_type.name
+                c_ret_ty = _C_SCALAR_MAP[base_ret]
                 lines.append(f"    {c_ret_ty} out_val = 0;")
                 c_args.append("&out_val")
             if has_fails:
@@ -2242,13 +2534,14 @@ def generate_bridge_c(spec: ModuleSpec, free_threaded: bool = False) -> str:
                 lines.append("    uint64_t err_len = 0;")
                 c_args.extend(["&err_ptr", "&err_len"])
 
-            if fn.release_gil:
-                lines.append("    Py_BEGIN_ALLOW_THREADS")
-            lines.append("    bpy_ensure_thread();")
-            lines.append(f"    rc = {sym}({', '.join(c_args)});")
-            lines.append(f"    trap_code = {rt}_last_trap_code();")
-            if fn.release_gil:
-                lines.append("    Py_END_ALLOW_THREADS")
+            lines.extend(
+                _emit_c_locked_call(
+                    handle_vars=h_vars,
+                    release_gil=fn.release_gil,
+                    call_stmt=f"rc = {sym}({', '.join(c_args)});",
+                    rt=rt,
+                )
+            )
 
             lines.append("    if (__builtin_expect(trap_code != 0, 0)) {")
             if has_out_buf:
