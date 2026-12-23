@@ -1,0 +1,13 @@
+.venv/
+.blood/
+.bloody-python-build/
+__pycache__/
+.pytest_cache/
+dist/
+build/
+*.so
+*.pyd
+*.a
+*.o
+*.whl
+*.egg-info/

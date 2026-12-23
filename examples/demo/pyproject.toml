@@ -1,0 +1,16 @@
+[build-system]
+requires = ["bloody-python"]
+build-backend = "bloody_python"
+
+[project]
+name = "blood-demo"
+version = "0.3.0"
+description = "Demo mixed Python + Blood package built with bloody-python"
+requires-python = ">=3.11"
+
+[tool.blood]
+package = "demo"
+module = "blood_demo._native"
+python-source = "python"
+rt-prefix = "blood_demo"
+gil-release = "auto"

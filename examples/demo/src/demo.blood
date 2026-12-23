@@ -1,0 +1,409 @@
+namespace demo;
+
+pub const MAX_FIB: u64 = 92u64
+pub const VERSION_TAG: str = "blood-demo-v0.3"
+
+@derive(Copy)
+pub struct EmptyInput {}
+
+@derive(Copy)
+pub struct OutOfRange {
+    pub value: i64,
+}
+
+/// Unit enum exposed as Color.Red / Color.Green / Color.Blue.
+@derive(Copy, Eq, bind.Pack)
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+/// Payload enum exposed as Shape.Dot / Shape.Circle / Shape.Rect (supports match/case!).
+@derive(Copy, bind.Pack)
+pub enum Shape {
+    Dot,
+    Circle { radius: f64 },
+    Rect { w: f64, h: f64 },
+}
+
+/// Summary statistics for a slice/vector of floats.
+@derive(Copy, bind.Pack)
+pub struct Stats {
+    pub count: u64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+
+/// A stateful native counter managed by Blood and exposed as a Python class.
+pub struct Counter {
+    priv label: str,
+    priv total: i64,
+}
+
+/// Create a new Counter with a label and starting value.
+pub fn Counter.new(label: str, start: i64) -> Counter {
+    Counter { label: label.clone(), total: start }
+}
+
+/// Factory classmethod creating a zero-initialized Counter.
+pub fn Counter.from_label(label: str) -> Counter {
+    Counter { label: label.clone(), total: 0 }
+}
+
+/// Increment the counter by delta and return the new total.
+pub fn Counter.inc(mut c: Counter, delta: i64) -> i64 {
+    c.total = c.total + delta
+    c.total
+}
+
+/// Add another Counter's total into this Counter.
+pub fn Counter.add_from(mut c: Counter, other: Counter) -> i64 {
+    c.total = c.total + other.total
+    c.total
+}
+
+/// Read the current counter total.
+pub fn Counter.value(c: Counter) -> i64 {
+    c.total
+}
+
+/// Return the counter's label.
+pub fn Counter.label(c: Counter) -> str {
+    c.label.clone()
+}
+
+/// Reset the counter to zero.
+pub fn Counter.reset(mut c: Counter) {
+    c.total = 0
+}
+
+/// Merge two Counters into a brand-new Counter.
+pub fn merge_counters(a: Counter, b: Counter) -> Counter {
+    Counter {
+        label: "${a.label}+${b.label}",
+        total: a.total + b.total,
+    }
+}
+
+/// Optionally construct a Counter (returns None if start < 0).
+pub fn maybe_counter(label: str, start: i64) -> Option<Counter> {
+    if start < 0 {
+        .None
+    } else {
+        .Some(Counter { label: label.clone(), total: start })
+    }
+}
+
+/// Return CSS hex string for a Color.
+pub fn color_hex(c: Color) -> str {
+    match c {
+        Color.Red => "#ff0000",
+        Color.Green => "#00ff00",
+        Color.Blue => "#0000ff",
+    }
+}
+
+/// Cycle to the next Color.
+pub fn next_color(c: Color) -> Color {
+    match c {
+        Color.Red => Color.Green,
+        Color.Green => Color.Blue,
+        Color.Blue => Color.Red,
+    }
+}
+
+/// Compute area of a Shape variant.
+pub fn shape_area(s: Shape) -> f64 {
+    match s {
+        Shape.Dot => 0.0,
+        Shape.Circle { radius } => 3.141592653589793 * radius * radius,
+        Shape.Rect { w, h } => w * h,
+    }
+}
+
+/// Construct a Shape variant from kind (0=Dot, 1=Circle, 2=Rect) and size.
+pub fn make_shape(kind: u8, size: f64) -> Shape {
+    if kind == 1u8 {
+        Shape.Circle { radius: size }
+    } else if kind == 2u8 {
+        Shape.Rect { w: size, h: size * 2.0 }
+    } else {
+        Shape.Dot
+    }
+}
+
+/// Add two 64-bit signed integers (traps on overflow in Blood!).
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+/// Integer quotient and remainder as a tuple.
+pub fn divmod_i64(a: i64, b: i64) -> (i64, i64) {
+    (a / b, a % b)
+}
+
+/// Compute the nth Fibonacci number (n in 0..=92).
+pub fn fib(n: u64) -> u64 fails { OutOfRange } {
+    if n > MAX_FIB {
+        fail OutOfRange { value: n.to_i64() }
+    }
+    let a: u64 = 0u64
+    let b: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let next = a + b
+        a = b
+        b = next
+        i = i + 1u64
+    }
+    a
+}
+
+/// Count occurrences of a single byte value in a zero-copy byte buffer.
+pub fn count_byte(data: [u8], needle: u8) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        if data[i] == needle {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Zero-copy dot product over two contiguous f64 buffers.
+pub fn dot_product(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        acc = acc + a[i] * b[i]
+        i = i + 1u64
+    }
+    acc
+}
+
+/// Scale a writable f64 buffer in-place with zero copies.
+pub fn scale_inplace(mut xs: [f64], factor: f64) {
+    let i: u64 = 0u64
+    let n = xs.len()
+    while i < n {
+        xs[i] = xs[i] * factor
+        i = i + 1u64
+    }
+}
+
+/// XOR a writable byte buffer in-place with zero copies.
+pub fn xor_inplace(mut data: [u8], key: u8) {
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        data[i] = data[i] ^ key
+        i = i + 1u64
+    }
+}
+
+/// Find the first index of a byte in a zero-copy buffer, or None.
+pub fn find_first(data: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        if data[i] == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Greet an optional name (returns "Hello, world!" when None).
+pub fn greet(name: Option<str>) -> str {
+    match name {
+        .Some(n) => "Hello, ${n}!",
+        .None => "Hello, world!",
+    }
+}
+
+/// Keep only strictly positive numbers from a vector.
+pub fn filter_positive(values: Vec<i64>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for v in values {
+        if v > 0 {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Return the unique strictly positive numbers as a Set<i64>.
+pub fn unique_positive(values: Set<i64>) -> Set<i64> {
+    let out = Set.new<i64>()
+    values.for_each { v =>
+        if v > 0 {
+            let _ = out.insert(v)
+        }
+    }
+    out
+}
+
+/// Sum weights by key across a Map<str, i64>, adding bonus to every entry.
+pub fn word_counts(counts: Map<str, i64>, bonus: i64) -> Map<str, i64> {
+    let out = Map.new<str, i64>()
+    counts.for_each { k, v =>
+        let _ = out.insert(k.clone(), v + bonus)
+    }
+    out
+}
+
+/// Join a vector of strings with a separator.
+pub fn join_words(words: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < words.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(words[i])
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Compute count/min/max/mean over a Vec<f64>, or None if empty.
+pub fn describe(values: Vec<f64>) -> Option<Stats> {
+    let n = values.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lo = values[0u64]
+    let hi = values[0u64]
+    let sum: f64 = 0.0
+    for v in values {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        sum = sum + v
+    }
+    .Some(Stats {
+        count: n,
+        min: lo,
+        max: hi,
+        mean: sum / n.to_f64(),
+    })
+}
+
+/// Scale the numeric fields of a Stats record by a factor.
+pub fn scale_stats(s: Stats, factor: f64) -> Stats {
+    Stats {
+        count: s.count,
+        min: s.min * factor,
+        max: s.max * factor,
+        mean: s.mean * factor,
+    }
+}
+
+/// Simple case-insensitive subsequence fuzzy score (0 if no match).
+pub fn fuzzy_score(query: str, candidate: str) -> u32 fails { EmptyInput } {
+    let qb = std.bytes.of_str(query)
+    let cb = std.bytes.of_str(candidate)
+    if qb.len() == 0u64 {
+        fail EmptyInput {}
+    }
+    let qi: u64 = 0u64
+    let ci: u64 = 0u64
+    let score: u32 = 0u32
+    let streak: u32 = 0u32
+    while qi < qb.len() && ci < cb.len() {
+        let qch = qb[qi]
+        let cch = cb[ci]
+        let ql = if qch >= 65u8 && qch <= 90u8 { qch + 32u8 } else { qch }
+        let cl = if cch >= 65u8 && cch <= 90u8 { cch + 32u8 } else { cch }
+        if ql == cl {
+            streak = streak + 1u32
+            score = score + 10u32 + streak * 5u32
+            if ci == 0u64 {
+                score = score + 15u32
+            }
+            qi = qi + 1u64
+        } else {
+            streak = 0u32
+        }
+        ci = ci + 1u64
+    }
+    if qi < qb.len() { 0u32 } else { score }
+}
+
+/// Convert ASCII lowercase bytes in a UTF-8 string to uppercase.
+pub fn to_upper_ascii(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        let u = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        out.push_byte(u)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Reverse bytes and return a new owned Bytes buffer.
+pub fn reverse_bytes(data: [u8]) -> std.bytes.Bytes {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(data[i])
+    }
+    out
+}
+
+/// Sum all primes up to limit (CPU-bound work to demonstrate GIL release).
+pub fn sum_primes(limit: u64) -> u64 {
+    if limit < 2u64 {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    let n: u64 = 2u64
+    while n <= limit {
+        let is_prime = true
+        let d: u64 = 2u64
+        while d * d <= n {
+            if n % d == 0u64 {
+                is_prime = false
+                break
+            }
+            d = d + 1u64
+        }
+        if is_prime {
+            total = total + n
+        }
+        n = n + 1u64
+    }
+    total
+}
+
+/// Read current monotonic/wall clock timestamp via Blood's std.sys.Clock capability.
+pub fn clock_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+test "demo v0.3 functions" {
+    assert add(2, 3) == 5
+    assert divmod_i64(17, 5) == (3, 2)
+    assert fib(10u64)? == 55u64
+    assert color_hex(Color.Green) == "#00ff00"
+    assert next_color(Color.Blue) == Color.Red
+    assert shape_area(Shape.Rect { w: 3.0, h: 4.0 }) == 12.0
+    let c1 = Counter.new("a", 10)
+    let c2 = Counter.from_label("b")
+    assert c2.inc(5) == 5
+    assert c1.add_from(c2) == 15
+    let c3 = merge_counters(c1, c2)
+    assert c3.value() == 20
+    assert c3.label() == "a+b"
+}
