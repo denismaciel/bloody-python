@@ -231,7 +231,9 @@ _CONST_SIG_RE = re.compile(r"^(?:pub\s+)?const\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*
 _REFINED_SIG_RE = re.compile(
     r"^(?:pub\s+)?type\s+(?P<name>[A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(?P<base>[A-Za-z0-9_]+)\s+where\s+(?P<pred>.+)$"
 )
-_PACK_IMPL_RE = re.compile(r"^impl\s+(?:r#)?bind\.(?:r#)?Pack\s+for\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_PACK_IMPL_RE = re.compile(
+    r"^impl\s+(?:(?:r#)?std\.)?(?:r#)?bind\.(?:r#)?Pack\s+for\s+(?P<target>(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*\.)*(?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*$"
+)
 _FIELD_RE = re.compile(r"^\s*(pub\s+)?(priv\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,=]+?)(?:\s*=\s*[^,]+)?\s*,?\s*$")
 
 
@@ -667,7 +669,10 @@ def inspect_blood_package(
         elif kind == "impl":
             m = _PACK_IMPL_RE.match(entry.get("sig", "").strip())
             if m:
-                pack_types.add(m.group(1))
+                target = m.group("target").replace("r#", "")
+                tparts = target.split(".")
+                if len(tparts) == 1 or ".".join(tparts[:-1]) == blood_package:
+                    pack_types.add(tparts[-1])
         elif kind == "fn" and is_pub and len(parts) == 3:
             method_entries.setdefault(parts[1], []).append(entry)
 
