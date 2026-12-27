@@ -450,7 +450,7 @@ def _dist_info_files(
 
     wheel_txt = (
         "Wheel-Version: 1.0\n"
-        "Generator: bloody-python 0.3.0\n"
+        "Generator: bloody-python 0.3.1\n"
         "Root-Is-Purelib: false\n"
         f"Tag: {py_tag}-{abi_tag}-{plat_tag}\n"
     ).encode("utf-8")

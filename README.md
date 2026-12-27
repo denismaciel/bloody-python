@@ -30,7 +30,7 @@ build-backend = "bloody_python"
 
 [project]
 name = "blood-demo"
-version = "0.3.0"
+version = "0.3.1"
 requires-python = ">=3.11"
 
 [tool.blood]
@@ -51,6 +51,6 @@ uv run --python 3.12 --with-editable . bloody-python verify --path examples/demo
 uv run --python 3.12 --with-editable . bloody-python build --path examples/demo
 
 # Run tests against the single cp311-abi3 wheel on any Python 3.11–3.15
-uv run --no-project --python 3.14 --with pytest --with examples/demo/dist/blood_demo-0.3.0-cp311-abi3-*.whl \
+uv run --no-project --python 3.14 --with pytest --with examples/demo/dist/blood_demo-0.3.1-cp311-abi3-*.whl \
   pytest -s examples/demo/tests/test_demo.py
 ```

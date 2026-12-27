@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bloody-python"
-version = "0.3.0"
+version = "0.3.1"
 description = "PyO3 + Maturin-style toolkit for invoking Blood libraries from Python via generated CPython abi3/3.14t extensions"
 readme = "README.md"
 requires-python = ">=3.11"
